@@ -33,7 +33,7 @@ def load_policy_file(policy_path: str | Path | None = None) -> dict[str, Any]:
         return json.loads(Path(policy_path).read_text(encoding="utf-8"))
     return {
         "policy_version": "default-inline",
-        "bm25": {"k1": 1.4, "b": 0.72},
+        "bm25": {"k1": 1.4, "b": 0.72, "idf_prior_docs": 20.0},
         "rrf": {"k": 60, "bm25_weight": 1.0, "vector_weight": 1.0, "ips_gamma": 0.08},
         "calibration": {
             "temperature": 1.85,
@@ -135,7 +135,10 @@ class CutterIndexCoordinator:
             note=note,
             external_store=self.store,
         )
-        self.match_service.invalidate_cache(pointer.config_hash, pointer.active_epoch, reason=f"ABORT:{fault_code}")
+        # No blanket retrieval-cache clear here: the match service keys cached
+        # rankings by the window-scoped tombstone signature, so only queries
+        # whose request window overlaps this lockout recompute; non-overlapping
+        # retries keep hitting the cache with identical positions.
         self.journal_service.record_event(
             tx_id=f"tx-{uuid.uuid4().hex[:12]}",
             action="ABORT_TOMBSTONE",
@@ -162,6 +165,10 @@ class CutterIndexCoordinator:
         active_snap, _ = self.index_service.get_postings_for_epoch(
             snap, expected_epoch_id=pointer.active_epoch, expected_config_hash=pointer.config_hash
         )
+        # Pull tombstones committed by other processes before ranking so that
+        # an overlapping abort is reflected in this search's signature and
+        # eligibility gate.
+        self.tombstone_service.refresh_from_store(self.store)
         match_resp = self.match_service.search(
             query=query,
             snapshot=active_snap,
@@ -179,7 +186,7 @@ class CutterIndexCoordinator:
                 track_radius_mm=cand.track_radius_mm,
                 blade_width_mm=cand.blade_width_mm,
                 cutter_ucs_mpa=cand.ucs_mpa,
-                rrf_score=cand.rrf_score,
+                rrf_score=cand.final_fusion_score,
             )
             for cand in match_resp.candidates
         ]

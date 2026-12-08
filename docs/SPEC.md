@@ -36,12 +36,22 @@
 $$\text{RRF}(d) = \frac{w_{\text{bm25}}}{k + \text{rank}_{\text{bm25}}(d)} + \frac{w_{\text{vec}}}{k + \text{rank}_{\text{vec}}(d)}$$
 当启用曝光位置偏置纠偏时，对历史复用位次 $p_d \ge 1$ 施加逆倾向因子 $(p_d)^{\gamma}$，其中 $\gamma \in [0, 1]$，确保尾部高适配滚刀不被头部高频常用刀永久掩盖。
 
-### 2.2 半开检修窗口与墓碑过滤
+**召回语料前置过滤**：档期覆盖不满足或检修锁定的滚刀在进入任何一路召回（BM25、向量、RRF 融合）之前即被剔除，不参与排名，因此不得占用任何一路召回的位次；`bm25_rank` / `cosine_rank` 均为可用候选集内的连续位次。
+
+### 2.2 档期作用域平滑 IDF（词频统计范围）
+BM25 的排名语料为档期内可用候选集 $W$（$N_w = |W|$），但词项文档频率不直接在窄档期上裸算，也不沿用全库裸值，而是以段快照全库统计（$df_g(t)$、$N_g$）为狄利克雷先验做伪计数平滑，$m$ 为策略参数 `bm25.idf_prior_docs`（伪文档数，默认 `20.0`）：
+$$df_{\text{eff}}(t) = df_w(t) + m \cdot \frac{df_g(t)}{N_g}, \qquad N_{\text{eff}} = N_w + m$$
+$$\text{idf}(t) = \ln\left(1 + \frac{N_{\text{eff}} - df_{\text{eff}}(t) + 0.5}{df_{\text{eff}}(t) + 0.5}\right)$$
+- 窄档期（$N_w \ll m$）下先验主导，偶然落入档期的单篇文档无法把词项 IDF 从全库稳定值显著拉开，避免放大偶然命中；
+- 当班可用集较大时窗口统计主导，全库常见但当班稀缺的刀（$df_w \ll df_g$ 占比）获得高于纯全库口径的 IDF，不被压低；
+- 文档长度归一一律使用段快照级 `avg_doc_len`（全库稳定量），不在窄档期上重算。
+
+### 2.3 半开检修窗口与墓碑过滤
 请求安装窗口 $[r_s, r_e)$ 与滚刀可调拨窗口 $[a_s, a_e)$、检修锁定窗口 $[l_s, l_e)$ 均遵循左闭右开语义：
 - 档期覆盖条件：$a_s \le r_s$ 且 $r_e \le a_e$
 - 检修冲突条件：$r_s < l_e \land l_s < r_e$；当 $r_s = l_e$ 或 $r_e = l_s$ 时判定为无交集放行。
 
-### 2.3 平移 LogSumExp、批不变标准化与 OOD 自由能
+### 2.4 平移 LogSumExp、批不变标准化与 OOD 自由能
 对特征向量 $\mathbf{x} \in \mathbb{R}^6$ 使用预拟合参考统计量 $(\boldsymbol{\mu}_{\text{ref}}, \boldsymbol{\sigma}_{\text{ref}})$ 执行逐样本独立标准化：
 $$z_j = \frac{x_j - \mu_{\text{ref},j}}{\sqrt{\sigma_{\text{ref},j}^2 + \varepsilon}}$$
 在批处理推理中通过显式掩码 `mask[i] in {0, 1}` 隔离补齐位，绝对禁止跨样本计算批均值/方差，保证单条推理与拼批推理的最大绝对误差 `< 1e-9`。
@@ -50,7 +60,7 @@ $$z_j = \frac{x_j - \mu_{\text{ref},j}}{\sqrt{\sigma_{\text{ref},j}^2 + \varepsi
 $$\text{LogSumExp}(\mathbf{s} / T) = m + \ln \sum_{c=1}^{C} \exp\left(\frac{s_c}{T} - m\right), \quad p_c = \frac{\exp(s_c/T - m)}{\sum_{j=1}^{C} \exp(s_j/T - m)}$$
 自由能得分 $E(\mathbf{s}) = -T \cdot \text{LogSumExp}(\mathbf{s}/T)$；若 $E(\mathbf{s}) > \tau_E$ 或标准差距离 $\max_j |z_j| > \tau_z$，判定为领域外工单（`REJECT_OOD`）。
 
-### 2.4 空集安全检索评测指标
+### 2.5 空集安全检索评测指标
 针对单条查询真值集合 $R$ 与检索返回序列 $H_K$：
 - 若 $|R| = 0$ 且 $|H_K| = 0$：标记 `EMPTY_BOTH`，各项指标记 `0.0`，不计入有效均值分母；
 - 若 $|R| = 0$ 且 $|H_K| > 0$：标记 `NO_RELEVANT_GT`，Recall/NDCG/MRR 记 `0.0` 并累加 `no_relevant_queries`；
@@ -60,3 +70,7 @@ $$\text{LogSumExp}(\mathbf{s} / T) = m + \ln \sum_{c=1}^{C} \exp\left(\frac{s_c}
 ## 3. 乐观锁与配置指纹传播契约
 - SQLite WAL 事务使用 `BEGIN IMMEDIATE` 获取写锁，核验 `UPDATE epoch_meta SET active_epoch=?, generation=generation+1, config_hash=? WHERE id=1 AND generation=?`；影响行数为 `0` 时抛出 `StaleGenerationError`（HTTP `409`）。
 - 策略配置指纹 `config_hash` 为政策关键参数规范 JSON 的 SHA-256 前 16 位十六进制串。切换/回滚或策略变更后，同步更新 `module_cache_state` 并失效下游模块内存缓存。
+- **检索缓存的窗口作用域墓碑签名**：`cutter_window_match` 的查询缓存键除 `epoch_id` / `config_hash` / `segment_digest` / 查询体外，还包含"与请求窗口相交且作用于段内滚刀的活跃墓碑"签名（`(cutter_id, fault_code, lock_start, lock_end)` 有序序列的 SHA-256 截断）。撤单/回滚不再整表清空检索缓存：
+  - 撤单锁定窗与查询档期**重叠** → 签名变化 → 缓存未命中 → 按最新墓碑重算，其他进程在提交后的查询即拿到新排序（检索前先从 WAL 库刷新墓碑视图）；
+  - 撤单锁定窗与查询档期**不重叠** → 签名不变 → 相同输入重试命中缓存且位次完全一致；
+  - 段外滚刀的墓碑不进入签名，避免无谓的缓存惊动。

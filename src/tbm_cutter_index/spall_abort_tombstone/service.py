@@ -106,6 +106,17 @@ class SpallAbortTombstoneService:
                 note=str(row["note"]),
             )
 
+    def refresh_from_store(self, external_store: Any) -> int:
+        """Replaces in-memory state with the store's committed tombstones.
+
+        Abort commits and rollback retractions from OTHER processes are only
+        visible through the shared WAL store, so the retrieval path calls this
+        before ranking. Returns the number of currently active tombstones.
+        """
+        self._entries = {}
+        self.load_from_store(external_store)
+        return len(self.all_active_entries())
+
     def active_entries_for_cutter(self, cutter_id: str) -> list[TombstoneEntry]:
         return [
             e

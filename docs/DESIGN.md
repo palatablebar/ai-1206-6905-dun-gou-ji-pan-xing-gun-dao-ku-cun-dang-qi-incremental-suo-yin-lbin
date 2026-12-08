@@ -26,6 +26,9 @@
 | 无相关真值或零命中检索查询评测 | 朴素 `hits / len(rel)` 与 `dcg / idcg` 触发除零异常 | 区分四类切片状态，返回 `0.0` 并单独统计空集分母数 | `src/tbm_cutter_index/cutter_hit_metrics/service.py` | `tests/test_cutter_hit_metrics.py::TestCutterHitMetrics::test_empty_hits_and_all_negative_no_div_zero` |
 | 异常地层超压/超磨蚀或非标刀盘尺寸输入 | 未校准模型给出高置信放行 | 温度缩放校准配合自由能阈值与马氏/标准差 Z 距离双门限拒识 | `src/tbm_cutter_index/ring_life_scorer/service.py` | `tests/test_ring_life_scorer.py::TestRingLifeScorer::test_ood_work_order_rejected_and_ece_improves` |
 | BM25 词项分与岩层余弦相似度量纲悬殊 | 直接相加被单路尺度垄断且受首屏位置偏差干扰 | 采用尺度无关的 RRF 秩融合与基于曝光位次的 IPS 逆倾向加权 | `src/tbm_cutter_index/cutter_window_match/service.py` | `tests/test_cutter_window_match.py::TestCutterWindowMatch::test_rrf_scale_invariance_and_ips_debias` |
+| 档期不符或锁定刀挤占召回位次 | 先打分后过滤导致可用刀的 BM25/向量/融合位次被不可用刀顶掉 | 合格门（档期覆盖 + 墓碑锁定）前置，三路召回仅在可用候选集上排名 | `src/tbm_cutter_index/cutter_window_match/service.py` | `tests/test_cutter_window_match.py::TestCutterWindowMatch::test_ineligible_cutters_occupy_no_recall_rank` |
+| 窄档期重算词频放大偶然命中、全库词频压低当班稀缺刀 | 小样本 df 方差大；全局 df 丢失当班稀缺性 | 档期可用集为排名语料，IDF 以全库 df 为狄利克雷先验做伪计数平滑（`bm25.idf_prior_docs`），avgdl 恒用全库值 | `src/tbm_cutter_index/cutter_window_match/service.py` | `tests/test_cutter_window_match.py::TestCutterWindowMatch::test_idf_scope_smoothed_between_window_and_global` |
+| 并发撤单后其他进程读到旧排序；不重叠档期被误清缓存 | 进程内缓存感知不到跨进程墓碑提交；整表清空又误伤不重叠查询 | 检索前从 WAL 库刷新墓碑视图，缓存键纳入窗口作用域墓碑签名：重叠即换键重算，不重叠原键命中 | `src/tbm_cutter_index/coordinator.py`、`src/tbm_cutter_index/cutter_window_match/service.py` | `tests/test_cross_process_search.py::TestCrossProcessSearchCoherence` |
 | 单条工单评分与补齐拼批评分结果漂移 | 批内均值方差污染导致同一样本在不同批次得分改变 | 锁定预拟合参考均值/方差并对批内无效槽位做显式掩码隔离 | `src/tbm_cutter_index/ring_life_scorer/service.py` | `tests/test_ring_life_scorer.py::TestRingLifeScorer::test_batch_invariance_single_vs_padded_batch` |
 | 策略参数更新或回滚后下游继续命中旧缓存 | 新旧索引段、召回参数与导出摘要错配 | 基于 `config_hash` 的级联失效注册与缓存键强校验，失配即强制重建 | `src/tbm_cutter_index/cutter_epoch_switch/service.py` | `tests/test_cutter_epoch_switch.py::TestCutterEpochSwitch::test_config_hash_invalidates_downstream_caches` |
 
@@ -33,6 +36,8 @@
 - **世代单调与传播一致性**：`epoch_meta.generation` 严格单调递增（每次切换或回滚加 1）；`config_hash` 由策略参数摘要计算得出，变更时同步写入 `module_cache_state` 并广播失效 `track_ring_inv_idx`、`cutter_window_match` 与 `tbm_index_journal` 缓存，防止跨世代混读。
 - **幂等与确定性重放**：同一 `(cutter_id, event_seq, depot_code)` 若负载摘要一致则幂等跳过并计数；若负载摘要冲突则进入隔离区并标注 `DUPLICATE_KEY_CONFLICT`。所有排序均以确定性二次键 `cutter_id` 收敛。
 - **故障安全隔离语义**：严重机械故障（`SEAL_OIL_LEAK`、`HUB_CRACK`、`BEARING_SEIZE`）标记为安全锁定墓碑，在世代回滚时仍保持阻断状态直至机务复检解除。
+- **检索缓存的撤单选择性失效**：撤单/回滚提交只改变窗口作用域墓碑签名，不清空检索缓存；档期重叠的查询必重算（含跨进程，经 WAL 库墓碑视图刷新），档期不重叠的相同输入重试必命中且位次一致。
+- **寿命评分输入契约**：`ring_life_scorer` 的 `rrf_score` 入参一律取检索侧最终融合分 `final_fusion_score`（RRF × IPS 纠偏权重），不再使用未纠偏的裸 RRF 分。
 
 ## 5. 当前范围与运行边界
 - 纯 Python 3.11 标准库离线自足运行，使用内置 SQLite WAL 与标准库 `ThreadingHTTPServer`，不依赖任何第三方 Python 包或外部网络权重服务。
